@@ -99,6 +99,8 @@ prepare_cert_store() {
     : > "$stage/system.txt"
     printf '%s\n' "$BOOT_ID" > "$stage/boot_id"
     # A fresh boot must read the native store, never the historical module cache.
+    # Accumulate only validated native files, then copy them in one invocation.
+    set --
     for input in "$SYSTEM_SOURCE"/*; do
         [ -f "$input" ] || continue
         name=${input##*/}
@@ -109,7 +111,7 @@ prepare_cert_store() {
             return 1
         fi
         digest=$(file_digest "$stage/current.der")
-        cp -p "$input" "$stage/certs/$name" || { remove_stage "$stage"; return 1; }
+        set -- "$@" "$input"
         printf '%s\t%s\n' "$digest" "$name" >> "$stage/index.tsv"
         printf '%s\n' "$name" >> "$stage/system.txt"
         original_count=$((original_count + 1))
@@ -119,6 +121,7 @@ prepare_cert_store() {
         remove_stage "$stage"
         return 1
     fi
+    cp -p "$@" "$stage/certs/" || { remove_stage "$stage"; return 1; }
     cp "$stage/index.tsv" "$stage/native.tsv" || { remove_stage "$stage"; return 1; }
     # Validate native hash sequences before adding any files.
     for input in "$stage/certs"/*; do
@@ -207,9 +210,9 @@ remove_stage() {
 }
 
 set_cert_permissions() {
-    local directory="$1" reference="$2" context file
+    local directory="$1" reference="$2" context
     chown -R root:root "$directory" && chmod 755 "$directory" || return 1
-    for file in "$directory"/*; do chmod 644 "$file" || return 1; done
+    chmod 644 "$directory"/* || return 1
     if [ "$(getenforce)" = Enforcing ]; then
         context=$(ls -Zd "$reference" | awk '{print $1}')
         case "$context" in u:object_r:*:s0*) ;; *) context=u:object_r:system_security_cacerts_file:s0 ;; esac
@@ -255,12 +258,12 @@ ns_run() {
 }
 
 prepare_mount_source() {
-    local file source_id mounted_id
+    local source_id mounted_id
     mkdir -p "$TEMP_DIR" || return 1
     if ! grep -q " $TEMP_DIR " /proc/self/mountinfo; then mount -t tmpfs -o mode=0755 tmpfs "$TEMP_DIR" || return 1; fi
     # Refuse to rebuild a source that already has a different live certificate set.
     if [ -n "$(ls -A "$TEMP_DIR")" ]; then verify_cert_mount "$TEMP_DIR" compatible; return $?; fi
-    for file in "$MODULE_CERT_DIR"/*; do cp -p "$file" "$TEMP_DIR/" || { umount "$TEMP_DIR"; return 1; }; done
+    cp -p "$MODULE_CERT_DIR"/* "$TEMP_DIR/" || { umount "$TEMP_DIR"; return 1; }
     set_cert_permissions "$TEMP_DIR" "$SYSTEM_SOURCE" && verify_cert_mount "$TEMP_DIR" compatible || {
         umount "$TEMP_DIR"; return 1
     }
@@ -296,7 +299,7 @@ mount_in_current_namespace() {
 }
 
 prepare_builtin() {
-    local destination file destinations directory apex_identity apex_parent
+    local destination destinations directory apex_identity apex_parent
     clean_builtin_outputs || return 1
     destinations="$MODDIR/system/etc/security/cacerts"
     if [ "$SDK" -ge 34 ]; then
@@ -312,7 +315,7 @@ prepare_builtin() {
     fi
     for destination in $destinations; do
         mkdir -p "$destination" || return 1
-        for file in "$MODULE_CERT_DIR"/*; do cp -p "$file" "$destination/" || return 1; done
+        cp -p "$MODULE_CERT_DIR"/* "$destination/" || return 1
         set_cert_permissions "$destination" "$SYSTEM_SOURCE" || return 1
     done
 }
