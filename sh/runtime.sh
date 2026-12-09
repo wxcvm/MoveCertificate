@@ -115,8 +115,47 @@ certificate_enabled() {
     return 0
 }
 
+# Cache only native DER identities, never a previously assembled trust store.
+# OpenSSL builds retain the full parser path; their implementation can change
+# independently of this module. Raw native bytes are copied from this boot.
+native_cache_key() (
+    local stage="$1" parser raw
+    [ -z "$CERT_OPENSSL" ] || return 1
+    parser=$(file_digest "$MODDIR/sh/runtime.sh") || return 1
+    cd "$stage/certs" || return 1
+    raw=$(sha256sum *) || return 1
+    printf '%s\n' "$parser" "$SDK" "$raw" > "$stage/native-inputs.tmp" || return 1
+    file_digest "$stage/native-inputs.tmp"
+)
+
+native_cache_restore() (
+    local stage="$1" key="$2" cache="$MODDIR/state/native-cache.tsv" seal="$MODDIR/state/native-cache.sha256" actual expected uid
+    [ ! -L "$MODDIR/state" ] && [ -f "$cache" ] && [ ! -L "$cache" ] &&
+        [ -f "$seal" ] && [ ! -L "$seal" ] || return 1
+    uid=$(id -u) || return 1
+    [ "$(stat -c '%u:%a' "$cache")" = "$uid:600" ] &&
+        [ "$(stat -c '%u:%a' "$seal")" = "$uid:600" ] || return 1
+    IFS= read -r expected < "$seal" || return 1
+    actual=$(file_digest "$cache") || return 1
+    [ "$actual" = "$expected" ] || return 1
+    awk -F '\t' -v key="$key" '
+        NR==FNR {names[++n]=$0; next}
+        FNR==1 {if ($0!=key) bad=1; next}
+        {i++; if (NF!=2 || length($1)!=64 || $1 ~ /[^0-9a-f]/ || $2!=names[i]) bad=1; print}
+        END {if (bad || n==0 || i!=n) exit 1}
+    ' "$stage/system.txt" "$cache" > "$stage/index.tsv"
+)
+
+native_cache_save() (
+    local stage="$1" key="$2" digest
+    { printf '%s\n' "$key" && cat "$stage/index.tsv"; } > "$stage/native-cache.tsv" || return 1
+    digest=$(file_digest "$stage/native-cache.tsv") || return 1
+    printf '%s\n' "$digest" > "$stage/native-cache.sha256" || return 1
+    chmod 600 "$stage/native-cache.tsv" "$stage/native-cache.sha256"
+)
+
 prepare_cert_store() {
-    local stage input name hash digest target index prior rc owner origin user_dir original_count=0
+    local stage input name hash digest target index prior rc owner origin user_dir cache_key='' original_count=0
     validate_selections || { print_log 'ERROR: invalid certificate selections'; return 1; }
     prior="$MODDIR/.state.previous"
     if [ -d "$prior" ]; then
@@ -128,22 +167,18 @@ prepare_cert_store() {
     : > "$stage/index.tsv"
     : > "$stage/system.txt"
     printf '%s\n' "$BOOT_ID" > "$stage/boot_id"
-    # A fresh boot must read the native store, never the historical module cache.
-    # Accumulate only validated native files, then copy them in one invocation.
+    # Always snapshot the current native files; only the DER index is reusable.
     set --
     for input in "$SYSTEM_SOURCE"/*; do
         [ -f "$input" ] || continue
         name=${input##*/}
         valid_cert_name "$name" || continue
-        if ! cert_to_der "$input" "$stage/current.der" system; then
+        if [ -L "$input" ] || [ ! -s "$input" ]; then
             print_log "ERROR: cannot read native certificate $input"
-            remove_stage "$stage"
-            return 1
+            remove_stage "$stage"; return 1
         fi
-        digest=$(file_digest "$stage/current.der") || { remove_stage "$stage"; return 1; }
         set -- "$@" "$input"
-        printf '%s\t%s\n' "$digest" "$name" >> "$stage/index.tsv"
-        printf '%s\n' "$name" >> "$stage/system.txt"
+        printf '%s\n' "$name" >> "$stage/system.txt" || { remove_stage "$stage"; return 1; }
         original_count=$((original_count + 1))
     done
     if [ "$original_count" -eq 0 ]; then
@@ -152,6 +187,27 @@ prepare_cert_store() {
         return 1
     fi
     cp -p "$@" "$stage/certs/" || { remove_stage "$stage"; return 1; }
+    cache_key=$(native_cache_key "$stage") || cache_key=''
+    rm -f "$stage/native-inputs.tmp" || { remove_stage "$stage"; return 1; }
+    if [ -n "$cache_key" ] && native_cache_restore "$stage" "$cache_key"; then
+        print_log 'Native DER index cache hit'
+    else
+        print_log 'Native DER index cache miss'
+        : > "$stage/index.tsv" || { remove_stage "$stage"; return 1; }
+        for input in "$stage/certs"/*; do
+            name=${input##*/}
+            if ! cert_to_der "$input" "$stage/current.der" system; then
+                print_log "ERROR: cannot read native certificate $name"
+                remove_stage "$stage"; return 1
+            fi
+            digest=$(file_digest "$stage/current.der") || { remove_stage "$stage"; return 1; }
+            printf '%s\t%s\n' "$digest" "$name" >> "$stage/index.tsv" || { remove_stage "$stage"; return 1; }
+        done
+    fi
+    if [ -n "$cache_key" ] && ! native_cache_save "$stage" "$cache_key"; then
+        rm -f "$stage/native-cache.tsv" "$stage/native-cache.sha256" || { remove_stage "$stage"; return 1; }
+        print_log 'WARN: native DER cache not saved'
+    fi
     cp "$stage/index.tsv" "$stage/native.tsv" || { remove_stage "$stage"; return 1; }
     # Validate native hash sequences before adding any files.
     for input in "$stage/certs"/*; do
