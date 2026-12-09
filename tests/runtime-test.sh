@@ -219,4 +219,19 @@ chmod 644 "$MODDIR/state/native-cache.tsv"
 prepare_cert_store || fail 'unsafe cache permission recovery'
 grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'unsafe cache permission accepted'
 ok 'unsafe cache permissions force rebuild'
+# Batch comparison checks the selected raw files, not DER equivalence.
+setup
+mkdir "$MODDIR/compare"
+cp "$SYSTEM_SOURCE/$HASH.0" "$MODDIR/compare/"
+compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" || fail 'matching raw files'
+printf '\nchanged\n' >> "$MODDIR/compare/$HASH.0"
+if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0"; then fail 'changed raw bytes accepted'; fi
+ok 'batch comparison detects raw byte changes'
+cp "$SYSTEM_SOURCE/$HASH.0" "$MODDIR/compare/"
+sha256sum() { return 127; }
+compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" || fail 'cmp fallback rejected identical files'
+printf '\nchanged\n' >> "$MODDIR/compare/$HASH.0"
+if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0"; then fail 'cmp fallback accepted mismatch'; fi
+unset -f sha256sum
+ok 'unavailable batch hash falls back to exact file comparison'
 printf 'PASS: %s shell regression cases\n' "$pass"
