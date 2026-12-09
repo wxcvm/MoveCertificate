@@ -183,4 +183,40 @@ for version in 34 37; do
     done
     ok "Android SDK $version builtin layouts preserve full CA contents and active aliases; provider result must verify"
 done
+# Exercise the native-only cache using the real parser and content hashes.
+setup
+mkdir -p "$MODDIR/sh"
+cp "$ROOT/sh/runtime.sh" "$MODDIR/sh/"
+cp "$FIX/collision.pem" "$MODDIR/user0/$HASH.0"
+prepare_cert_store || fail 'native cache cold preparation'
+[ -s "$MODDIR/state/native-cache.tsv" ] && [ -s "$MODDIR/state/native-cache.sha256" ] || fail 'native cache missing'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'cold cache reported hit'
+ok 'native cache is created only after fresh native parsing'
+: > "$LOG_PATH"
+rm "$MODDIR/user0/$HASH.0"
+prepare_cert_store || fail 'native cache warm preparation'
+grep -q 'Native DER index cache hit' "$LOG_PATH" || fail 'valid native cache missed'
+[ ! -e "$MODULE_CERT_DIR/$HASH.1" ] || fail 'cache restored deleted user certificate'
+ok 'native cache hit still rebuilds the user certificate set'
+: > "$LOG_PATH"
+printf 'corrupt\n' >> "$MODDIR/state/native-cache.tsv"
+prepare_cert_store || fail 'corrupt cache recovery'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'corrupt cache accepted'
+ok 'corrupt native index is rebuilt'
+: > "$LOG_PATH"
+cp "$FIX/collision.pem" "$SYSTEM_SOURCE/$HASH.0"
+prepare_cert_store || fail 'native content change'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'changed native input used old index'
+cmp -s "$FIX/collision.pem" "$MODULE_CERT_DIR/$HASH.0" || fail 'native content stale'
+ok 'native content change invalidates cache'
+: > "$LOG_PATH"
+printf '\n# parser revision\n' >> "$MODDIR/sh/runtime.sh"
+prepare_cert_store || fail 'parser revision change'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'parser revision did not invalidate cache'
+ok 'parser revision invalidates native cache'
+: > "$LOG_PATH"
+chmod 644 "$MODDIR/state/native-cache.tsv"
+prepare_cert_store || fail 'unsafe cache permission recovery'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'unsafe cache permission accepted'
+ok 'unsafe cache permissions force rebuild'
 printf 'PASS: %s shell regression cases\n' "$pass"
