@@ -101,10 +101,11 @@ mkdir -p "$WORK/apex/com.android.conscrypt@active/cacerts"
 ln -s com.android.conscrypt@active "$WORK/apex/com.android.conscrypt"
 cp "$WORK/native"/* "$WORK/apex/com.android.conscrypt/cacerts/"
 : > "$OPS"
-prelude='sha256sum() { echo hash >> "$OPS"; command sha256sum "$@"; };'
+prelude='sha256sum() { printf "%s\n" "$*" >> "$OPS"; command sha256sum "$@"; };'
 sh -c "$prelude
 $script" fixture verify "$WORK/apex/com.android.conscrypt/cacerts" "$manifest" builtin '' || fail 'alias verification'
-[ "$(wc -l < "$OPS")" -eq 2 ] || fail 'same APEX directory hashed more than once'
+[ "$(wc -l < "$OPS")" -eq 1 ] || fail 'expected one digest batch for identical APEX aliases'
+[ "$(cat "$OPS")" = '12345678.0 12345678.1' ] || fail 'digest batch omitted or duplicated a certificate'
 ok 'identical active APEX aliases share one content check in the same namespace'
 
 # Test boot orchestration separately from filesystem namespaces.

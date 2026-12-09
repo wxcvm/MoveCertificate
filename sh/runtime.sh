@@ -30,6 +30,16 @@ init_paths() {
 
 print_log() { printf '[MoveCertificate] %s\n' "$*" >> "$LOG_PATH"; }
 
+# /proc/uptime provides boot-relative time without spawning date/cat.
+# Diagnostics are best effort and must not alter the boot decision.
+boot_mark() {
+    local stamp idle
+    if read -r stamp idle < /proc/uptime; then
+        case "$stamp" in ''|*[!0-9.]*) ;; *) print_log "timing phase=$1 uptime_s=$stamp" || : ;; esac
+    fi
+    return 0
+}
+
 write_runtime() {
     local state="$1" reason="${2:-none}"
     {
@@ -38,13 +48,23 @@ write_runtime() {
     } > "$RUNTIME.tmp" && chmod 600 "$RUNTIME.tmp" && mv -f "$RUNTIME.tmp" "$RUNTIME"
 }
 
-valid_cert_name() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}\.[0-9]+$'; }
+valid_cert_hash() {
+    case "$1" in
+        [0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+valid_cert_name() {
+    case "$1" in *.*) ;; *) return 1 ;; esac
+    valid_cert_hash "${1%.*}" || return 1
+    case "${1##*.}" in ''|*[!0123456789]*) return 1 ;; *) return 0 ;; esac
+}
 
 # Fingerprints use canonical DER, so PEM and DER copies of the same CA deduplicate.
 # Android already validates user-store certificates. Untrusted custom files need
 # a real X.509 parser; do not guess from one ASN.1 byte when openssl is unavailable.
 cert_to_der() {
-    local input="$1" output="$2" origin="${3:-system}" byte
+    local input="$1" output="$2" origin="${3:-system}" byte payload extra
     [ -f "$input" ] && [ ! -L "$input" ] && [ -s "$input" ] || return 1
     if [ -n "$CERT_OPENSSL" ]; then
         "$CERT_OPENSSL" x509 -in "$input" -outform DER -out "$output" 2>/dev/null || \
@@ -55,17 +75,37 @@ cert_to_der() {
     else
         [ "$origin" != custom ] || return 2
         if grep -q -- '-----BEGIN CERTIFICATE-----' "$input"; then
-            sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$input" | \
-                sed '1d;$d' | tr -d '\r\n ' | base64 -d > "$output" || return 1
+            # Match the previous sed range and first/last-line removal, but
+            # extract the payload in one pass and check the extractor status.
+            payload=$(awk '
+                !active && /-----BEGIN CERTIFICATE-----/ {active=1; starting=1}
+                active {
+                    if (seen > 1) {gsub(/[ \r]/, "", previous); printf "%s", previous}
+                    previous=$0; seen++
+                    if (!starting && /-----END CERTIFICATE-----/) active=0
+                    starting=0
+                }
+            ' "$input") || return 1
+            printf '%s' "$payload" | base64 -d > "$output" || return 1
         else
             cp -f "$input" "$output" || return 1
         fi
     fi
-    byte=$(od -An -tx1 -N1 "$output" | tr -d ' \n')
-    [ "$byte" = 30 ] && [ -s "$output" ]
+    byte=$(od -An -tx1 -N1 "$output") || return 1
+    read -r byte extra <<EOF
+$byte
+EOF
+    [ "$byte" = 30 ] && [ -z "$extra" ] && [ -s "$output" ]
 }
 
-file_digest() { sha256sum "$1" | cut -d' ' -f1; }
+file_digest() {
+    local digest
+    digest=$(sha256sum "$1") || return 1
+    digest=${digest%% *}
+    [ "${#digest}" -eq 64 ] || return 1
+    case "$digest" in *[!0123456789abcdef]*) return 1 ;; esac
+    printf '%s\n' "$digest"
+}
 
 validate_selections() {
     [ -f "$SELECTION_PATH" ] || return 0
@@ -85,8 +125,78 @@ certificate_enabled() {
     return 0
 }
 
+# Cache only native DER identities, never a previously assembled trust store.
+# OpenSSL builds retain the full parser path; their implementation can change
+# independently of this module. Raw native bytes are copied from this boot.
+native_cache_key() (
+    local stage="$1" parser raw
+    [ -z "$CERT_OPENSSL" ] || return 1
+    parser=$(file_digest "$MODDIR/sh/runtime.sh") || return 1
+    cd "$stage/certs" || return 1
+    raw=$(sha256sum *) || return 1
+    printf '%s\n' "$parser" "$SDK" "$raw" > "$stage/native-inputs.tmp" || return 1
+    file_digest "$stage/native-inputs.tmp"
+)
+
+native_cache_restore() (
+    local stage="$1" key="$2" cache="$MODDIR/state/native-cache.tsv" seal="$MODDIR/state/native-cache.sha256" actual expected uid
+    [ ! -L "$MODDIR/state" ] && [ -f "$cache" ] && [ ! -L "$cache" ] &&
+        [ -f "$seal" ] && [ ! -L "$seal" ] || return 1
+    uid=$(id -u) || return 1
+    [ "$(stat -c '%u:%a' "$cache")" = "$uid:600" ] &&
+        [ "$(stat -c '%u:%a' "$seal")" = "$uid:600" ] || return 1
+    IFS= read -r expected < "$seal" || return 1
+    actual=$(file_digest "$cache") || return 1
+    [ "$actual" = "$expected" ] || return 1
+    awk -F '\t' -v key="$key" '
+        NR==FNR {names[++n]=$0; next}
+        FNR==1 {if ($0!=key) bad=1; next}
+        {i++; if (NF!=2 || length($1)!=64 || $1 ~ /[^0-9a-f]/ || $2!=names[i]) bad=1; print}
+        END {if (bad || n==0 || i!=n) exit 1}
+    ' "$stage/system.txt" "$cache" > "$stage/index.tsv"
+)
+
+native_cache_save() (
+    local stage="$1" key="$2" digest
+    { printf '%s\n' "$key" && cat "$stage/index.tsv"; } > "$stage/native-cache.tsv" || return 1
+    digest=$(file_digest "$stage/native-cache.tsv") || return 1
+    printf '%s\n' "$digest" > "$stage/native-cache.sha256" || return 1
+    chmod 600 "$stage/native-cache.tsv" "$stage/native-cache.sha256"
+)
+
+# Compare the original file contents, not the canonical DER fingerprints.
+# Names are identical and ordered in both batches. Fall back to exact cmp
+# only if hashing is unavailable or fails, not after a confirmed mismatch.
+compare_cert_files() {
+    local first="$1" second="$2" name expected actual
+    shift 2
+    [ "$#" -gt 0 ] || return 1
+    for name do
+        valid_cert_name "$name" && [ -f "$first/$name" ] && [ -f "$second/$name" ] || return 1
+    done
+    if expected=$(cd "$first" && sha256sum "$@") &&
+       actual=$(cd "$second" && sha256sum "$@") &&
+       [ -n "$expected" ] && [ -n "$actual" ]; then
+        [ "$expected" = "$actual" ] || return 1
+        # Equal truncated or malformed output is not proof of equal files.
+        if printf '%s\n' "$expected" | awk -v names="$*" '
+            BEGIN {n=split(names, want, " ")}
+            NF!=2 || length($1)!=64 || $1 ~ /[^0-9a-f]/ || $2!=want[NR] {bad=1}
+            END {if (bad || NR!=n) exit 1}
+        '; then
+            return 0
+        fi
+        # An incomplete digest list must use the exact comparison below.
+    fi
+    # Retain byte-for-byte verification when batch hashing is unavailable.
+    for name do
+        cmp -s "$first/$name" "$second/$name" || return 1
+    done
+    return 0
+}
+
 prepare_cert_store() {
-    local stage input name hash digest target index prior rc owner origin user_dir original_count=0
+    local stage input name hash digest target index prior rc owner origin user_dir cache_key='' original_count=0
     validate_selections || { print_log 'ERROR: invalid certificate selections'; return 1; }
     prior="$MODDIR/.state.previous"
     if [ -d "$prior" ]; then
@@ -98,26 +208,46 @@ prepare_cert_store() {
     : > "$stage/index.tsv"
     : > "$stage/system.txt"
     printf '%s\n' "$BOOT_ID" > "$stage/boot_id"
-    # A fresh boot must read the native store, never the historical module cache.
+    # Always snapshot the current native files; only the DER index is reusable.
+    set --
     for input in "$SYSTEM_SOURCE"/*; do
         [ -f "$input" ] || continue
         name=${input##*/}
         valid_cert_name "$name" || continue
-        if ! cert_to_der "$input" "$stage/current.der" system; then
+        if [ -L "$input" ] || [ ! -s "$input" ]; then
             print_log "ERROR: cannot read native certificate $input"
-            remove_stage "$stage"
-            return 1
+            remove_stage "$stage"; return 1
         fi
-        digest=$(file_digest "$stage/current.der")
-        cp -p "$input" "$stage/certs/$name" || { remove_stage "$stage"; return 1; }
-        printf '%s\t%s\n' "$digest" "$name" >> "$stage/index.tsv"
-        printf '%s\n' "$name" >> "$stage/system.txt"
+        set -- "$@" "$input"
+        printf '%s\n' "$name" >> "$stage/system.txt" || { remove_stage "$stage"; return 1; }
         original_count=$((original_count + 1))
     done
     if [ "$original_count" -eq 0 ]; then
         print_log "ERROR: native trust store is empty; refusing to replace it"
         remove_stage "$stage"
         return 1
+    fi
+    cp -p "$@" "$stage/certs/" || { remove_stage "$stage"; return 1; }
+    cache_key=$(native_cache_key "$stage") || cache_key=''
+    rm -f "$stage/native-inputs.tmp" || { remove_stage "$stage"; return 1; }
+    if [ -n "$cache_key" ] && native_cache_restore "$stage" "$cache_key"; then
+        print_log 'Native DER index cache hit'
+    else
+        print_log 'Native DER index cache miss'
+        : > "$stage/index.tsv" || { remove_stage "$stage"; return 1; }
+        for input in "$stage/certs"/*; do
+            name=${input##*/}
+            if ! cert_to_der "$input" "$stage/current.der" system; then
+                print_log "ERROR: cannot read native certificate $name"
+                remove_stage "$stage"; return 1
+            fi
+            digest=$(file_digest "$stage/current.der") || { remove_stage "$stage"; return 1; }
+            printf '%s\t%s\n' "$digest" "$name" >> "$stage/index.tsv" || { remove_stage "$stage"; return 1; }
+        done
+    fi
+    if [ -n "$cache_key" ] && ! native_cache_save "$stage" "$cache_key"; then
+        rm -f "$stage/native-cache.tsv" "$stage/native-cache.sha256" || { remove_stage "$stage"; return 1; }
+        print_log 'WARN: native DER cache not saved'
     fi
     cp "$stage/index.tsv" "$stage/native.tsv" || { remove_stage "$stage"; return 1; }
     # Validate native hash sequences before adding any files.
@@ -145,17 +275,17 @@ prepare_cert_store() {
             cert_to_der "$input" "$stage/current.der" "$origin"
             rc=$?
             if [ "$rc" -ne 0 ]; then
-                digest=$(file_digest "$input")
+                digest=$(file_digest "$input") || { remove_stage "$stage"; return 1; }
                 printf '%s\t-\t%s\t%s\n' "$digest" "$input" "unverified" >> "$stage/sources.tsv"
                 print_log "SKIP $input: X.509 validation unavailable or failed (status=$rc); input preserved"
                 continue
             fi
-            digest=$(file_digest "$stage/current.der")
+            digest=$(file_digest "$stage/current.der") || { remove_stage "$stage"; return 1; }
             hash=${name%.*}
             if [ -n "$CERT_OPENSSL" ]; then
                 hash=$("$CERT_OPENSSL" x509 -inform DER -in "$stage/current.der" -subject_hash_old -noout) || { remove_stage "$stage"; return 1; }
             fi
-            printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{8}$' || { remove_stage "$stage"; return 1; }
+            valid_cert_hash "$hash" || { remove_stage "$stage"; return 1; }
             target=$(awk -F '\t' -v d="$digest" '$1 == d {print $2; exit}' "$stage/native.tsv")
             if [ -n "$target" ]; then
                 printf '%s\t%s\t%s\tnative\n' "$digest" "$target" "$input" >> "$stage/sources.tsv"
@@ -180,10 +310,12 @@ prepare_cert_store() {
             printf '%s\t%s\t%s\tpending\n' "$digest" "$target" "$input" >> "$stage/sources.tsv"
         done
     done
-    # Recheck every original file byte-for-byte before publishing the new set.
+    # Recheck the original bytes of every native file before publishing.
+    set --
     while IFS= read -r name; do
-        cmp -s "$SYSTEM_SOURCE/$name" "$stage/certs/$name" || { remove_stage "$stage"; return 1; }
+        set -- "$@" "$name"
     done < "$stage/system.txt"
+    compare_cert_files "$SYSTEM_SOURCE" "$stage/certs" "$@" || { remove_stage "$stage"; return 1; }
     if ! set_cert_permissions "$stage/certs" "$SYSTEM_SOURCE"; then
         remove_stage "$stage"; return 1
     fi
@@ -207,9 +339,9 @@ remove_stage() {
 }
 
 set_cert_permissions() {
-    local directory="$1" reference="$2" context file
+    local directory="$1" reference="$2" context
     chown -R root:root "$directory" && chmod 755 "$directory" || return 1
-    for file in "$directory"/*; do chmod 644 "$file" || return 1; done
+    chmod 644 "$directory"/* || return 1
     if [ "$(getenforce)" = Enforcing ]; then
         context=$(ls -Zd "$reference" | awk '{print $1}')
         case "$context" in u:object_r:*:s0*) ;; *) context=u:object_r:system_security_cacerts_file:s0 ;; esac
@@ -224,10 +356,11 @@ verify_cert_mount() {
     [ -d "$target" ] && [ -d "$MODULE_CERT_DIR" ] || return 1
     want=$(ls -1 "$MODULE_CERT_DIR" | wc -l)
     [ "$want" -gt 0 ] || return 1
+    set --
     for file in "$MODULE_CERT_DIR"/*; do
-        name=${file##*/}
-        [ -f "$file" ] && cmp -s "$file" "$target/$name" || return 1
+        set -- "$@" "${file##*/}"
     done
+    compare_cert_files "$MODULE_CERT_DIR" "$target" "$@" || return 1
     if [ "$mode" = compatible ]; then
         got=$(ls -1 "$target" | wc -l)
         [ "$got" -eq "$want" ] || return 1
@@ -255,12 +388,12 @@ ns_run() {
 }
 
 prepare_mount_source() {
-    local file source_id mounted_id
+    local source_id mounted_id
     mkdir -p "$TEMP_DIR" || return 1
     if ! grep -q " $TEMP_DIR " /proc/self/mountinfo; then mount -t tmpfs -o mode=0755 tmpfs "$TEMP_DIR" || return 1; fi
     # Refuse to rebuild a source that already has a different live certificate set.
     if [ -n "$(ls -A "$TEMP_DIR")" ]; then verify_cert_mount "$TEMP_DIR" compatible; return $?; fi
-    for file in "$MODULE_CERT_DIR"/*; do cp -p "$file" "$TEMP_DIR/" || { umount "$TEMP_DIR"; return 1; }; done
+    cp -p "$MODULE_CERT_DIR"/* "$TEMP_DIR/" || { umount "$TEMP_DIR"; return 1; }
     set_cert_permissions "$TEMP_DIR" "$SYSTEM_SOURCE" && verify_cert_mount "$TEMP_DIR" compatible || {
         umount "$TEMP_DIR"; return 1
     }
@@ -296,7 +429,7 @@ mount_in_current_namespace() {
 }
 
 prepare_builtin() {
-    local destination file destinations directory apex_identity apex_parent
+    local destination destinations directory apex_identity apex_parent
     clean_builtin_outputs || return 1
     destinations="$MODDIR/system/etc/security/cacerts"
     if [ "$SDK" -ge 34 ]; then
@@ -312,7 +445,7 @@ prepare_builtin() {
     fi
     for destination in $destinations; do
         mkdir -p "$destination" || return 1
-        for file in "$MODULE_CERT_DIR"/*; do cp -p "$file" "$destination/" || return 1; done
+        cp -p "$MODULE_CERT_DIR"/* "$destination/" || return 1
         set_cert_permissions "$destination" "$SYSTEM_SOURCE" || return 1
     done
 }
@@ -381,17 +514,19 @@ verify_processes() {
     return 1
 }
 
-namespace_store_manifest() {
-    local file name digest count=0
-    for file in "$MODULE_CERT_DIR"/*; do
-        name=${file##*/}
+namespace_store_manifest() (
+    local file name hashes
+    cd "$MODULE_CERT_DIR" || return 1
+    set --
+    for file in *; do
+        name=$file
         [ -f "$file" ] && valid_cert_name "$name" || return 1
-        digest=$(sha256sum "$file") || return 1
-        printf '%s %s\n' "${digest%% *}" "$name"
-        count=$((count + 1))
+        set -- "$@" "$name"
     done
-    [ "$count" -gt 0 ]
-}
+    [ "$#" -gt 0 ] || return 1
+    hashes=$(sha256sum "$@") || return 1
+    printf '%s\n' "$hashes" | awk -v expected="$#" 'NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ {bad=1; next} {print $1 " " $2} END {if (bad || NR != expected) exit 1}'
+)
 
 check_process_namespace() {
     local pid="$1" namespace="$2" output

@@ -183,4 +183,68 @@ for version in 34 37; do
     done
     ok "Android SDK $version builtin layouts preserve full CA contents and active aliases; provider result must verify"
 done
+# Exercise the native-only cache using the real parser and content hashes.
+setup
+mkdir -p "$MODDIR/sh"
+cp "$ROOT/sh/runtime.sh" "$MODDIR/sh/"
+cp "$FIX/collision.pem" "$MODDIR/user0/$HASH.0"
+prepare_cert_store || fail 'native cache cold preparation'
+[ -s "$MODDIR/state/native-cache.tsv" ] && [ -s "$MODDIR/state/native-cache.sha256" ] || fail 'native cache missing'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'cold cache reported hit'
+ok 'native cache is created only after fresh native parsing'
+: > "$LOG_PATH"
+rm "$MODDIR/user0/$HASH.0"
+prepare_cert_store || fail 'native cache warm preparation'
+grep -q 'Native DER index cache hit' "$LOG_PATH" || fail 'valid native cache missed'
+[ ! -e "$MODULE_CERT_DIR/$HASH.1" ] || fail 'cache restored deleted user certificate'
+ok 'native cache hit still rebuilds the user certificate set'
+: > "$LOG_PATH"
+printf 'corrupt\n' >> "$MODDIR/state/native-cache.tsv"
+prepare_cert_store || fail 'corrupt cache recovery'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'corrupt cache accepted'
+ok 'corrupt native index is rebuilt'
+: > "$LOG_PATH"
+cp "$FIX/collision.pem" "$SYSTEM_SOURCE/$HASH.0"
+prepare_cert_store || fail 'native content change'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'changed native input used old index'
+cmp -s "$FIX/collision.pem" "$MODULE_CERT_DIR/$HASH.0" || fail 'native content stale'
+ok 'native content change invalidates cache'
+: > "$LOG_PATH"
+printf '\n# parser revision\n' >> "$MODDIR/sh/runtime.sh"
+prepare_cert_store || fail 'parser revision change'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'parser revision did not invalidate cache'
+ok 'parser revision invalidates native cache'
+: > "$LOG_PATH"
+chmod 644 "$MODDIR/state/native-cache.tsv"
+prepare_cert_store || fail 'unsafe cache permission recovery'
+grep -q 'Native DER index cache miss' "$LOG_PATH" || fail 'unsafe cache permission accepted'
+ok 'unsafe cache permissions force rebuild'
+# Batch comparison checks the selected raw files, not DER equivalence.
+setup
+mkdir "$MODDIR/compare"
+cp "$SYSTEM_SOURCE/$HASH.0" "$MODDIR/compare/"
+compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" || fail 'matching raw files'
+printf '\nchanged\n' >> "$MODDIR/compare/$HASH.0"
+if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0"; then fail 'changed raw bytes accepted'; fi
+ok 'batch comparison detects raw byte changes'
+cp "$SYSTEM_SOURCE/$HASH.0" "$MODDIR/compare/"
+sha256sum() { return 127; }
+compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" || fail 'cmp fallback rejected identical files'
+printf '\nchanged\n' >> "$MODDIR/compare/$HASH.0"
+if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0"; then fail 'cmp fallback accepted mismatch'; fi
+unset -f sha256sum
+ok 'unavailable batch hash falls back to exact file comparison'
+# A successful but incomplete digest command must not hide a changed file.
+cp "$SYSTEM_SOURCE/$HASH.0" "$MODDIR/compare/"
+cp "$FIX/collision.pem" "$SYSTEM_SOURCE/$HASH.1"
+cp "$FIX/collision.pem" "$MODDIR/compare/$HASH.1"
+sha256sum() { command sha256sum "$1"; }
+compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" "$HASH.1" || fail 'truncated digest fallback rejected matching files'
+printf '\nchanged\n' >> "$MODDIR/compare/$HASH.1"
+if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" "$HASH.1"; then fail 'truncated digest hid mismatch'; fi
+unset -f sha256sum
+ok 'truncated batch digest cannot hide changes in later files'
+boot_mark fixture_phase
+grep -Eq 'timing phase=fixture_phase uptime_s=[0-9]+\.[0-9]+' "$LOG_PATH" || fail 'boot timing marker missing'
+ok 'boot marker records monotonic uptime'
 printf 'PASS: %s shell regression cases\n' "$pass"
