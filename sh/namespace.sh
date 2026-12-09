@@ -16,6 +16,32 @@ if [ -n "$expected_namespace" ] && [ "$(readlink /proc/self/ns/mnt)" != "$expect
     exit 1
 fi
 
+# Verify every expected file in a single digest invocation. Keep the same
+# manifest validation and file existence checks as the diagnostic path.
+check_store_batch() (
+    cd "$1" || return 1
+    set --
+    canonical='' separator=''
+    while read -r digest name extra; do
+        hash=${name%.*}; sequence=${name##*.}
+        case "$digest" in ''|*[!0-9a-f]*) return 1 ;; esac
+        case "$hash" in ''|*[!0-9a-f]*) return 1 ;; esac
+        case "$sequence" in ''|*[!0-9]*) return 1 ;; esac
+        [ -z "$extra" ] && [ "${#digest}" -eq 64 ] && [ "${#hash}" -eq 8 ] &&
+            [ "$name" = "$hash.$sequence" ] && [ -f "$name" ] || return 1
+        set -- "$@" "$name"
+        canonical="${canonical}${separator}${digest} ${name}"
+        separator='
+'
+    done <<EOF_MANIFEST
+$expected
+EOF_MANIFEST
+    [ "$#" -gt 0 ] || return 1
+    hashes=$(sha256sum "$@" 2>/dev/null) || return 1
+    actual=$(printf '%s\n' "$hashes" | awk 'NF != 2 {bad=1; next} {print $1 " " $2} END {if (bad) exit 1}') || return 1
+    [ "$actual" = "$canonical" ]
+)
+
 verified_directories=' '
 check_store() {
     directory=$1
@@ -24,21 +50,27 @@ check_store() {
     # Active APEX aliases often resolve to the identical certificate directory.
     # Hash that object once per invocation; do not cache across namespaces/boots.
     case "$verified_directories" in *" $directory_identity "*) return 0 ;; esac
-    printf '%s\n' "$expected" | while read -r digest name extra; do
-        hash=${name%.*}; sequence=${name##*.}
-        case "$digest" in ''|*[!0-9a-f]*) echo 'reason=invalid_expected_store'; exit 1 ;; esac
-        case "$hash" in ''|*[!0-9a-f]*) echo 'reason=invalid_expected_store'; exit 1 ;; esac
-        case "$sequence" in ''|*[!0-9]*) echo 'reason=invalid_expected_store'; exit 1 ;; esac
-        [ -z "$extra" ] && [ "${#digest}" -eq 64 ] && [ "${#hash}" -eq 8 ] &&
-            [ "$name" = "$hash.$sequence" ] || { echo 'reason=invalid_expected_store'; exit 1; }
-        [ -f "$directory/$name" ] || { echo "reason=certificate_missing path=$directory name=$name"; exit 1; }
-        actual=$(sha256sum "$directory/$name" 2>/dev/null) || {
-            echo "reason=certificate_unreadable path=$directory name=$name"; exit 1;
-        }
-        [ "${actual%% *}" = "$digest" ] || {
-            echo "reason=certificate_mismatch path=$directory name=$name"; exit 1;
-        }
-    done || return 1
+    if ! check_store_batch "$directory"; then
+        # Preserve the original detailed failure reasons. A failed batch
+        # must never be accepted merely because a second read succeeds.
+        printf '%s\n' "$expected" | while read -r digest name extra; do
+            hash=${name%.*}; sequence=${name##*.}
+            case "$digest" in ''|*[!0-9a-f]*) echo 'reason=invalid_expected_store'; exit 1 ;; esac
+            case "$hash" in ''|*[!0-9a-f]*) echo 'reason=invalid_expected_store'; exit 1 ;; esac
+            case "$sequence" in ''|*[!0-9]*) echo 'reason=invalid_expected_store'; exit 1 ;; esac
+            [ -z "$extra" ] && [ "${#digest}" -eq 64 ] && [ "${#hash}" -eq 8 ] &&
+                [ "$name" = "$hash.$sequence" ] || { echo 'reason=invalid_expected_store'; exit 1; }
+            [ -f "$directory/$name" ] || { echo "reason=certificate_missing path=$directory name=$name"; exit 1; }
+            actual=$(sha256sum "$directory/$name" 2>/dev/null) || {
+                echo "reason=certificate_unreadable path=$directory name=$name"; exit 1;
+            }
+            [ "${actual%% *}" = "$digest" ] || {
+                echo "reason=certificate_mismatch path=$directory name=$name"; exit 1;
+            }
+        done || return 1
+        echo "reason=certificate_batch_failed path=$directory"
+        return 1
+    fi
     if [ "$mode" = compatible ]; then
         want=$(printf '%s\n' "$expected" | wc -l)
         got=$(ls -1 "$directory" | wc -l)
