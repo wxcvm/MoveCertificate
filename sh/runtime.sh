@@ -38,7 +38,17 @@ write_runtime() {
     } > "$RUNTIME.tmp" && chmod 600 "$RUNTIME.tmp" && mv -f "$RUNTIME.tmp" "$RUNTIME"
 }
 
-valid_cert_name() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}\.[0-9]+$'; }
+valid_cert_hash() {
+    case "$1" in
+        [0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+valid_cert_name() {
+    case "$1" in *.*) ;; *) return 1 ;; esac
+    valid_cert_hash "${1%.*}" || return 1
+    case "${1##*.}" in ''|*[!0123456789]*) return 1 ;; *) return 0 ;; esac
+}
 
 # Fingerprints use canonical DER, so PEM and DER copies of the same CA deduplicate.
 # Android already validates user-store certificates. Untrusted custom files need
@@ -65,7 +75,14 @@ cert_to_der() {
     [ "$byte" = 30 ] && [ -s "$output" ]
 }
 
-file_digest() { sha256sum "$1" | cut -d' ' -f1; }
+file_digest() {
+    local digest
+    digest=$(sha256sum "$1") || return 1
+    digest=${digest%% *}
+    [ "${#digest}" -eq 64 ] || return 1
+    case "$digest" in *[!0123456789abcdef]*) return 1 ;; esac
+    printf '%s\n' "$digest"
+}
 
 validate_selections() {
     [ -f "$SELECTION_PATH" ] || return 0
@@ -110,7 +127,7 @@ prepare_cert_store() {
             remove_stage "$stage"
             return 1
         fi
-        digest=$(file_digest "$stage/current.der")
+        digest=$(file_digest "$stage/current.der") || { remove_stage "$stage"; return 1; }
         set -- "$@" "$input"
         printf '%s\t%s\n' "$digest" "$name" >> "$stage/index.tsv"
         printf '%s\n' "$name" >> "$stage/system.txt"
@@ -148,17 +165,17 @@ prepare_cert_store() {
             cert_to_der "$input" "$stage/current.der" "$origin"
             rc=$?
             if [ "$rc" -ne 0 ]; then
-                digest=$(file_digest "$input")
+                digest=$(file_digest "$input") || { remove_stage "$stage"; return 1; }
                 printf '%s\t-\t%s\t%s\n' "$digest" "$input" "unverified" >> "$stage/sources.tsv"
                 print_log "SKIP $input: X.509 validation unavailable or failed (status=$rc); input preserved"
                 continue
             fi
-            digest=$(file_digest "$stage/current.der")
+            digest=$(file_digest "$stage/current.der") || { remove_stage "$stage"; return 1; }
             hash=${name%.*}
             if [ -n "$CERT_OPENSSL" ]; then
                 hash=$("$CERT_OPENSSL" x509 -inform DER -in "$stage/current.der" -subject_hash_old -noout) || { remove_stage "$stage"; return 1; }
             fi
-            printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{8}$' || { remove_stage "$stage"; return 1; }
+            valid_cert_hash "$hash" || { remove_stage "$stage"; return 1; }
             target=$(awk -F '\t' -v d="$digest" '$1 == d {print $2; exit}' "$stage/native.tsv")
             if [ -n "$target" ]; then
                 printf '%s\t%s\t%s\tnative\n' "$digest" "$target" "$input" >> "$stage/sources.tsv"
@@ -384,17 +401,19 @@ verify_processes() {
     return 1
 }
 
-namespace_store_manifest() {
-    local file name digest count=0
-    for file in "$MODULE_CERT_DIR"/*; do
-        name=${file##*/}
+namespace_store_manifest() (
+    local file name hashes
+    cd "$MODULE_CERT_DIR" || return 1
+    set --
+    for file in *; do
+        name=$file
         [ -f "$file" ] && valid_cert_name "$name" || return 1
-        digest=$(sha256sum "$file") || return 1
-        printf '%s %s\n' "${digest%% *}" "$name"
-        count=$((count + 1))
+        set -- "$@" "$name"
     done
-    [ "$count" -gt 0 ]
-}
+    [ "$#" -gt 0 ] || return 1
+    hashes=$(sha256sum "$@") || return 1
+    printf '%s\n' "$hashes" | awk -v expected="$#" 'NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ {bad=1; next} {print $1 " " $2} END {if (bad || NR != expected) exit 1}'
+)
 
 check_process_namespace() {
     local pid="$1" namespace="$2" output
