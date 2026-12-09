@@ -31,10 +31,13 @@ if [ "$(getprop sys.boot_completed)" != 1 ]; then
     print_log 'ERROR: boot completion timed out'
     exit 1
 fi
+boot_mark process_verify_start
 if verify_processes; then
+    boot_mark process_verify_end
     write_runtime ready
     print_log 'Certificates verified in init and zygote namespaces'
 else
+    boot_mark process_verify_failed
     write_runtime failed process_verification_failed
     print_log 'ERROR: final namespace verification failed'
     exit 1
