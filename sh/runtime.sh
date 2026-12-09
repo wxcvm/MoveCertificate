@@ -30,6 +30,16 @@ init_paths() {
 
 print_log() { printf '[MoveCertificate] %s\n' "$*" >> "$LOG_PATH"; }
 
+# /proc/uptime provides boot-relative time without spawning date/cat.
+# Diagnostics are best effort and must not alter the boot decision.
+boot_mark() {
+    local stamp idle
+    if read -r stamp idle < /proc/uptime; then
+        case "$stamp" in ''|*[!0-9.]*) ;; *) print_log "timing phase=$1 uptime_s=$stamp" || : ;; esac
+    fi
+    return 0
+}
+
 write_runtime() {
     local state="$1" reason="${2:-none}"
     {
@@ -167,8 +177,16 @@ compare_cert_files() {
     if expected=$(cd "$first" && sha256sum "$@") &&
        actual=$(cd "$second" && sha256sum "$@") &&
        [ -n "$expected" ] && [ -n "$actual" ]; then
-        [ "$expected" = "$actual" ]
-        return $?
+        [ "$expected" = "$actual" ] || return 1
+        # Equal truncated or malformed output is not proof of equal files.
+        if printf '%s\n' "$expected" | awk -v names="$*" '
+            BEGIN {n=split(names, want, " ")}
+            NF!=2 || length($1)!=64 || $1 ~ /[^0-9a-f]/ || $2!=want[NR] {bad=1}
+            END {if (bad || NR!=n) exit 1}
+        '; then
+            return 0
+        fi
+        # An incomplete digest list must use the exact comparison below.
     fi
     # Retain byte-for-byte verification when batch hashing is unavailable.
     for name do
