@@ -54,7 +54,7 @@ valid_cert_name() {
 # Android already validates user-store certificates. Untrusted custom files need
 # a real X.509 parser; do not guess from one ASN.1 byte when openssl is unavailable.
 cert_to_der() {
-    local input="$1" output="$2" origin="${3:-system}" byte
+    local input="$1" output="$2" origin="${3:-system}" byte payload extra
     [ -f "$input" ] && [ ! -L "$input" ] && [ -s "$input" ] || return 1
     if [ -n "$CERT_OPENSSL" ]; then
         "$CERT_OPENSSL" x509 -in "$input" -outform DER -out "$output" 2>/dev/null || \
@@ -65,14 +65,27 @@ cert_to_der() {
     else
         [ "$origin" != custom ] || return 2
         if grep -q -- '-----BEGIN CERTIFICATE-----' "$input"; then
-            sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$input" | \
-                sed '1d;$d' | tr -d '\r\n ' | base64 -d > "$output" || return 1
+            # Match the previous sed range and first/last-line removal, but
+            # extract the payload in one pass and check the extractor status.
+            payload=$(awk '
+                !active && /-----BEGIN CERTIFICATE-----/ {active=1; starting=1}
+                active {
+                    if (seen > 1) {gsub(/[ \r]/, "", previous); printf "%s", previous}
+                    previous=$0; seen++
+                    if (!starting && /-----END CERTIFICATE-----/) active=0
+                    starting=0
+                }
+            ' "$input") || return 1
+            printf '%s' "$payload" | base64 -d > "$output" || return 1
         else
             cp -f "$input" "$output" || return 1
         fi
     fi
-    byte=$(od -An -tx1 -N1 "$output" | tr -d ' \n')
-    [ "$byte" = 30 ] && [ -s "$output" ]
+    byte=$(od -An -tx1 -N1 "$output") || return 1
+    read -r byte extra <<EOF
+$byte
+EOF
+    [ "$byte" = 30 ] && [ -z "$extra" ] && [ -s "$output" ]
 }
 
 file_digest() {
