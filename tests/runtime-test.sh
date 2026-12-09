@@ -234,4 +234,17 @@ printf '\nchanged\n' >> "$MODDIR/compare/$HASH.0"
 if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0"; then fail 'cmp fallback accepted mismatch'; fi
 unset -f sha256sum
 ok 'unavailable batch hash falls back to exact file comparison'
+# A successful but incomplete digest command must not hide a changed file.
+cp "$SYSTEM_SOURCE/$HASH.0" "$MODDIR/compare/"
+cp "$FIX/collision.pem" "$SYSTEM_SOURCE/$HASH.1"
+cp "$FIX/collision.pem" "$MODDIR/compare/$HASH.1"
+sha256sum() { command sha256sum "$1"; }
+compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" "$HASH.1" || fail 'truncated digest fallback rejected matching files'
+printf '\nchanged\n' >> "$MODDIR/compare/$HASH.1"
+if compare_cert_files "$SYSTEM_SOURCE" "$MODDIR/compare" "$HASH.0" "$HASH.1"; then fail 'truncated digest hid mismatch'; fi
+unset -f sha256sum
+ok 'truncated batch digest cannot hide changes in later files'
+boot_mark fixture_phase
+grep -Eq 'timing phase=fixture_phase uptime_s=[0-9]+\.[0-9]+' "$LOG_PATH" || fail 'boot timing marker missing'
+ok 'boot marker records monotonic uptime'
 printf 'PASS: %s shell regression cases\n' "$pass"
