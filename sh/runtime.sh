@@ -154,6 +154,29 @@ native_cache_save() (
     chmod 600 "$stage/native-cache.tsv" "$stage/native-cache.sha256"
 )
 
+# Compare the original file contents, not the canonical DER fingerprints.
+# Names are identical and ordered in both batches. Fall back to exact cmp
+# only if hashing is unavailable or fails, not after a confirmed mismatch.
+compare_cert_files() {
+    local first="$1" second="$2" name expected actual
+    shift 2
+    [ "$#" -gt 0 ] || return 1
+    for name do
+        valid_cert_name "$name" && [ -f "$first/$name" ] && [ -f "$second/$name" ] || return 1
+    done
+    if expected=$(cd "$first" && sha256sum "$@") &&
+       actual=$(cd "$second" && sha256sum "$@") &&
+       [ -n "$expected" ] && [ -n "$actual" ]; then
+        [ "$expected" = "$actual" ]
+        return $?
+    fi
+    # Retain byte-for-byte verification when batch hashing is unavailable.
+    for name do
+        cmp -s "$first/$name" "$second/$name" || return 1
+    done
+    return 0
+}
+
 prepare_cert_store() {
     local stage input name hash digest target index prior rc owner origin user_dir cache_key='' original_count=0
     validate_selections || { print_log 'ERROR: invalid certificate selections'; return 1; }
@@ -269,10 +292,12 @@ prepare_cert_store() {
             printf '%s\t%s\t%s\tpending\n' "$digest" "$target" "$input" >> "$stage/sources.tsv"
         done
     done
-    # Recheck every original file byte-for-byte before publishing the new set.
+    # Recheck the original bytes of every native file before publishing.
+    set --
     while IFS= read -r name; do
-        cmp -s "$SYSTEM_SOURCE/$name" "$stage/certs/$name" || { remove_stage "$stage"; return 1; }
+        set -- "$@" "$name"
     done < "$stage/system.txt"
+    compare_cert_files "$SYSTEM_SOURCE" "$stage/certs" "$@" || { remove_stage "$stage"; return 1; }
     if ! set_cert_permissions "$stage/certs" "$SYSTEM_SOURCE"; then
         remove_stage "$stage"; return 1
     fi
@@ -313,10 +338,11 @@ verify_cert_mount() {
     [ -d "$target" ] && [ -d "$MODULE_CERT_DIR" ] || return 1
     want=$(ls -1 "$MODULE_CERT_DIR" | wc -l)
     [ "$want" -gt 0 ] || return 1
+    set --
     for file in "$MODULE_CERT_DIR"/*; do
-        name=${file##*/}
-        [ -f "$file" ] && cmp -s "$file" "$target/$name" || return 1
+        set -- "$@" "${file##*/}"
     done
+    compare_cert_files "$MODULE_CERT_DIR" "$target" "$@" || return 1
     if [ "$mode" = compatible ]; then
         got=$(ls -1 "$target" | wc -l)
         [ "$got" -eq "$want" ] || return 1
